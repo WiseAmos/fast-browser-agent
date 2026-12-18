@@ -9,13 +9,20 @@ understands structurally.
 
 Fast Browser Agent replaces that loop with three ideas, inspired by
 streaming computer-use systems (e.g. OpenAI's Skydive) and broker-style
-browser stacks:
+browser stacks. Inspired by, not equivalent to: this is **not** a
+full-duplex system — see
+[What streaming means here](#what-streaming-means-here-and-what-it-doesnt)
+below for exactly which directions stream and which do not.
 
-1. **Structured state, streamed as diffs.** The broker perceives the page
+1. **Structured state, diffed locally.** The broker perceives the page
    through the accessibility tree — roles, names, states, bounds — pruned
-   and tagged with stable refs (`e1`, `e2`, …). After the first snapshot it
-   sends only diffs (added / removed / changed refs, URL), coalesced over a
-   30ms window, each with a revision number.
+   and tagged with stable refs (`e1`, `e2`, …). Each new snapshot is diffed
+   against the previous one (added / removed / changed refs, URL) and the
+   diff is pushed to the local session manager, coalesced over a 30ms
+   window, each with a revision number. With today's chat-completions
+   transport the model itself receives a fresh snapshot at the start of
+   each generation, not the diff stream — diffs drive local cancellation
+   and replanning, they do not enter a running generation.
 2. **Actions are programs, not clicks.** One model generation emits a macro
    (`fill → click → wait_for → extract → done`) as a stream of JSON actions.
    The broker executes action #1 while the model is still generating
@@ -37,12 +44,13 @@ WebSocket, talking raw CDP to Chromium.
                       │
                       ▼
 ┌────────────────────────────────────────────────────────────┐
-│ PLANNER SESSION (streaming)                                │
+│ PLANNER SESSION (one per generation)                       │
 │  demo planner (rule-based) or LLM adapter (SSE)            │
-│  emits macro actions incrementally                         │
+│  macro actions stream OUT, executed on arrival             │
 └──────────────▲──────────────────────────┬──────────────────┘
-     state diffs (pushed, coalesced)      │ macro actions
-                                          ▼ (executed on arrival)
+     state diffs pushed IN locally        │ macro actions
+     (coalesced; replan/cancel only —     ▼ (early execution)
+      never into a running generation)
 ┌────────────────────────────────────────────────────────────┐
 │ SESSION MANAGER                                            │
 │  diff queue + coalescing · revisions · ref-invalidation    │
@@ -62,8 +70,10 @@ WebSocket, talking raw CDP to Chromium.
 └────────────────────────────────────────────────────────────┘
 ```
 
-The planner/model only ever sees snapshots, diffs and verbs — never CDP,
-the raw DOM, or credentials (**broker separation**).
+The planner interface only ever carries snapshots, diffs and verbs, and
+the model itself sees snapshots and verbs (diffs stay local with the
+chat transport) — never CDP, the raw DOM, or credentials
+(**broker separation**).
 
 Full design notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
@@ -76,8 +86,11 @@ Full design notes: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   `scroll`, `wait_for` (event-driven, timeout-capped), `assert`, `extract`,
   `extract_text`, `screenshot`, `done`. Targets bind by ref or by late-bound
   semantic query (`{role, name_contains}`) for elements that appear later.
-- Streaming planner interface (`Planner` / `PlannerSession`): diffs pushed
-  in, actions emitted via async generator, executed early.
+- Streaming planner interface (`Planner` / `PlannerSession`), asymmetric
+  by design: actions stream out via async generator and execute early;
+  diffs are pushed in locally (coalesced, revision-numbered) for
+  ref-invalidation cancellation and replanning — with chat APIs they
+  cannot enter a generation that is already running.
 - OpenAI-compatible LLM adapter with incremental NDJSON action parsing from
   the SSE token stream — works with NVIDIA NIM, OpenAI, and compatible
   providers; or bring your own helper process that authenticates itself
@@ -148,22 +161,45 @@ export LLM_HELPER="python3 /path/to/your/nim-helper.py chat-stream"
 npm run demo
 ```
 
-### How streaming works here
+### What streaming means here (and what it doesn't)
 
-Public LLM APIs are not full-duplex: input cannot enter a generation that
-is already running. So this project streams in the two directions that are
-available, and gets most of the benefit:
+"Streaming" in this project names two different mechanisms, and only one
+of them reaches the model mid-generation. Chat-completions APIs (NVIDIA
+NIM, OpenAI-compatible providers) are request/response with a streamed
+reply: once a generation starts, no new input can enter it. So:
 
-- **Out:** tokens stream over SSE; each complete JSON action is parsed and
-  executed immediately, while later actions are still generating.
-- **In:** state diffs are pushed to the planner session as pages change
-  (coalesced, revision-numbered). If a generation ends without `done`, or
-  a step fails, the session replans from a fresh snapshot with progress and
-  failures in context — 1–2 generations per task in live tests.
+- **Actions stream out — real, model-facing.** Tokens arrive over SSE;
+  each complete JSON action is parsed incrementally and executed
+  immediately, while later actions are still generating (**early
+  execution**). This is the direction that deletes the screenshot loop's
+  per-step model latency.
+- **Diffs are pushed in — local only, replan-only.** State diffs are
+  pushed to the planner session as snapshots change (coalesced over 30ms,
+  revision-numbered). They are used locally: a diff that removes a ref a
+  pending action targets cancels the macro instead of running blind, and
+  priority (interrupt-class) diffs flush immediately. But the diff
+  content never enters a running generation — the LLM adapter queues
+  pushed diffs and does not feed them to the model. If a generation ends
+  without `done`, a step fails, or verification rejects a false `done`,
+  `runGoal` starts a **new** generation from a fresh snapshot plus
+  progress/failure history (1–2 generations per task in live tests).
+  That replan round is a turn boundary, however fast it is.
 
-A Realtime/Live-style API would map diffs → input events and tool calls →
-actions on one socket: same `PlannerSession` interface, different
-transport (not implemented).
+| | Skydive-style full-duplex | This system today |
+|---|---|---|
+| Model input while generating | New page state enters the running generation and steers it | Impossible over chat completions; diffs wait for the next generation (replan) |
+| Model output | Actions stream out, executed as they arrive | Same: SSE tokens → incremental JSON actions → early execution |
+| Session shape | One persistent bidirectional session | `SessionManager` persists across rounds; a new `PlannerSession` + generation per round |
+| Reaction to a page change mid-plan | Model adjusts in flight | Local code cancels on invalidated refs / assertion failure, then replans from a fresh snapshot |
+| Transport | Realtime/Live-style socket (or internal equivalent) | HTTPS POST + SSE per generation (NIM / OpenAI-compatible) |
+
+A Realtime/Live-style transport could close the inbound gap — diffs →
+input events, tool calls → actions, one socket — but it is **not
+implemented**, and even those APIs mostly interrupt-and-restart rather
+than truly steer a running generation. The research and the design for
+that transport (including why Gemini Live's audio-only output is a poor
+fit and OpenAI's Responses mid-turn steering is the closest match) are in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#full-duplex-transports-research-and-design-not-implemented).
 
 ### Live LLM results
 
@@ -185,6 +221,40 @@ thinking disabled, on the five local fixture tasks:
   two other free-tier models took 17–20s to first token and were unusable
   for speed. Latency varies by provider, model and tier — measure yours.
 
+### v2 speed work (18 Dec 2026, measured before/after)
+
+- **Broker:** profiled first (`npm run profile`). Mouse acks and per-step
+  snapshots dominated. Pipelined Input events, bounds caching,
+  DOMSnapshot for large pages, cache-first query resolution and zero-CDP
+  extract cut click 14.5ms -> 4.2ms, extract 2.3ms -> 0.05ms, pooled
+  action median 4.13ms -> 3.22ms, and bench macro total excluding the
+  800ms-delay task 239ms -> ~107ms (**2.2x**). Fill (~6ms) and scroll
+  (~13ms, frame-bound headless) remain above the 5ms target.
+- **Site memory:** verified macros are cached per origin+path+goal with
+  refs rebound to role+name queries, and replayed deterministically.
+  Live NIM first runs of 2.3-2.5s repeated in **27-39ms at 0 model
+  calls** (~65-90x); verification failure invalidates and falls back to
+  the planner. Consent-gated and secret-field steps are never cached.
+- **Prompt/model:** compact snapshot format cuts snapshot chars ~51% on
+  fixtures (~44% on a synthetic 240-node page); TTFA did not measurably
+  move on the free tier (queue variance dominates), but prompt-discipline
+  fixes cut one task from 6 rounds/FAIL to 2 rounds/PASS. Twelve more
+  NIM models probed; none beat qwen on speed+discipline. A generation
+  timeout (10s) plus fallback model (`LLM_FALLBACK_MODEL`, default
+  nemotron-3.5-bolt-e4b) now survives per-model endpoint stalls —
+  observed live when qwen hung >45s while the fallback answered in 0.64s.
+- **User Chrome session:** attach to your own running Chrome
+  (`CHROME_CDP_URL`, loopback only) or launch with a persistent profile
+  (`CHROME_PROFILE_DIR`), plus a signup flow with consent pause and
+  verification-code/CAPTCHA handover. See
+  [docs/REAL-WEB.md](docs/REAL-WEB.md) for setup, security and honest
+  bot-detection/ToS limits. No stealth, fingerprint spoofing or CAPTCHA
+  solving — legitimate user-session automation only.
+- **Streaming claims audited:** outbound SSE + early execution is real;
+  inbound diffs are local and replan-only with chat APIs. See "What
+  streaming means here" above and the full-duplex research in
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Benchmark
 
 Measured 18 Dec 2026 on the development machine. Macro mode = this system
@@ -195,19 +265,25 @@ so page-load time ≈ 0 — on the real web, page load dominates both modes.
 
 | task | mode | ok | total ms | time-to-1st-action ms | actions | model calls | actions/sec |
 |---|---|---|---|---|---|---|---|
-| search+extract | macro | yes | 47 | 13 | 5 | 1 | 105.9 |
-| search+extract | baseline(sim) | yes | 5044 | 1266 | 8 | 4 | 1.6 |
-| form-fill | macro | yes | 86 | 9 | 7 | 1 | 81.8 |
-| form-fill | baseline(sim) | yes | 7640 | 1256 | 12 | 6 | 1.6 |
-| multi-step-flow | macro | yes | 71 | 20 | 6 | 1 | 84.4 |
-| multi-step-flow | baseline(sim) | yes | 6339 | 1260 | 10 | 5 | 1.6 |
-| dynamic-delay | macro | yes | 819 | 12 | 4 | 1 | 4.9 |
-| dynamic-delay | baseline(sim) | yes | 3770 | 1260 | 6 | 3 | 1.6 |
-| modal-dialog | macro | yes | 50 | 12 | 5 | 1 | 99.9 |
-| modal-dialog | baseline(sim) | yes | 5080 | 1254 | 8 | 4 | 1.6 |
+| search+extract | macro | yes | 35 | 8 | 5 | 1 | 144.2 |
+| search+extract | memory-repeat | yes | 21 | 7 | 4 | 0 | 187.9 |
+| search+extract | baseline(sim) | yes | 5081 | 1315 | 8 | 4 | 1.6 |
+| form-fill | macro | yes | 35 | 6 | 7 | 1 | 201.6 |
+| form-fill | memory-repeat | yes | 62 | 12 | 6 | 0 | 96.8 |
+| form-fill | baseline(sim) | yes | 7587 | 1266 | 12 | 6 | 1.6 |
+| multi-step-flow | macro | yes | 19 | 5 | 6 | 1 | 312.8 |
+| multi-step-flow | memory-repeat | yes | 20 | 5 | 5 | 0 | 244.2 |
+| multi-step-flow | baseline(sim) | yes | 6273 | 1263 | 10 | 5 | 1.6 |
+| dynamic-delay | macro | yes | 810 | 4 | 4 | 1 | 4.9 |
+| dynamic-delay | memory-repeat | yes | 809 | 3 | 3 | 0 | 3.7 |
+| dynamic-delay | baseline(sim) | yes | 3753 | 1255 | 6 | 3 | 1.6 |
+| modal-dialog | macro | yes | 18 | 5 | 5 | 1 | 277.2 |
+| modal-dialog | memory-repeat | yes | 47 | 6 | 4 | 0 | 85.1 |
+| modal-dialog | baseline(sim) | yes | 5020 | 1260 | 8 | 4 | 1.6 |
 
-**Totals: macro 1073ms vs baseline(sim) 27873ms = 26.0× faster; model
-calls 5 vs 22; success 5/5.** The dynamic-delay task is bounded by the
+**Totals: macro 917ms vs baseline(sim) 27714ms = 30.2× faster; model
+calls 5 vs 22; success 5/5. Repeat tasks via site memory: 960ms total
+(incl. the fixture's own 800ms delay), 0 model calls, success 5/5.** The dynamic-delay task is bounded by the
 fixture's real 800ms content delay — the agent waits exactly as long as the
 page does, like a human. Treat the ratio as an architecture comparison on
 local fixtures, not a real-web claim: real page loads, bot checks and model
@@ -220,11 +296,14 @@ latency will compress it.
 | `src/cdp.ts` | Chromium launcher + zero-dependency raw CDP WebSocket client |
 | `src/broker.ts` | Owns CDP; AX snapshot/refs, actionability, verbs, macro executor, consent gate |
 | `src/diff.ts` | Snapshot diffing, diff merging/coalescing, formatting |
-| `src/planner.ts` | Streaming `Planner`/`PlannerSession` interface + deterministic demo planner |
-| `src/llm-planner.ts` | OpenAI-compatible streaming adapter (NVIDIA NIM / OpenAI), incremental NDJSON action parsing from SSE |
+| `src/planner.ts` | `Planner`/`PlannerSession` interface (actions stream out; diffs pushed in, replan-only) + deterministic demo planner |
+| `src/llm-planner.ts` | OpenAI-compatible adapter (NVIDIA NIM / OpenAI): SSE token stream → incremental NDJSON actions, executed early |
 | `src/session.ts` | SessionManager: diff queue + coalescing, revisions, cancellation, interrupts, early execution, replanning + verification loop |
 | `src/verify.ts` | Independent goal verification against fresh page state |
-| `src/fixtures.ts` | Local test pages (search, form, flow, dynamic, modal) |
+| `src/site-memory.ts` | Verified-macro cache: deterministic replay at 0 model calls, planner fallback on mismatch |
+| `src/handover.ts` | Signup flow with consent pause + verification/CAPTCHA human handover; secrets never reach the model |
+| `src/profile.ts` | Broker/CDP profiling harness (`npm run profile`) |
+| `src/fixtures.ts` | Local test pages (search, form, flow, dynamic, modal, signup) |
 | `src/tasks.ts` | Benchmark task specs with verification specs |
 | `src/bench.ts` | Benchmark vs naive screenshot-per-step baseline |
 | `src/demo.ts` | End-to-end demo printout |
@@ -256,12 +335,17 @@ Current limitations, honestly:
   bundled Chromium also needs a network egress route (see Quickstart).
 - Goal verification needs a caller-supplied spec; goals with no checkable
   text/URL/extracted proof still rely on the model's `done`.
-- Diffs are computed per snapshot; continuous MutationObserver diff
-  streaming between actions is not finished.
-- Single tab, single browser, temp profile per launch — no warm pool,
-  persistent login, parallel tabs or speculation/prefetch yet.
-- No routing tiers (API/search/fetch before opening a browser), no
-  site-memory macro cache (replay known flows with zero model calls).
+- Diffs are computed per snapshot and consumed locally (cancellation,
+  replanning); continuous MutationObserver diff streaming between
+  actions is not finished, and with chat APIs diffs cannot enter a
+  running generation at all — inbound streaming to the model would need
+  a Realtime/Live/steering transport (researched, not implemented).
+- Single tab at a time; attach-to-user-Chrome and persistent-profile
+  modes exist (docs/REAL-WEB.md) but warm pool, parallel tabs and
+  speculation/prefetch do not yet.
+- No routing tiers (API/search/fetch before opening a browser).
+  Site-memory replay exists but binds by role+name first-match; changed
+  or personalised pages fall back to the planner.
 - Visual fallback is just a `screenshot` verb; no Set-of-Mark grounding for
   canvas/maps/broken-ARIA pages.
 - Consent gate is a name-pattern check; no credential vault, approval UI,
@@ -274,9 +358,10 @@ Roadmap, in order:
 1. Real-website tasks with verification specs; measure page-load-inclusive
    task time against a human baseline.
 2. Pushed diff stream between actions (MutationObserver → broker →
-   planner), not just post-action diffs.
-3. Site memory (cache successful macros, replay deterministically, LLM only
-   on mismatch) + background-tab speculation.
+   session manager), not just post-action diffs. This speeds up local
+   cancellation; feeding diffs into the model mid-generation additionally
+   needs a full-duplex/steering transport (see ARCHITECTURE.md).
+3. Background-tab speculation/prefetch (site-memory replay is done).
 4. Set-of-Mark visual fallback and parallel tabs.
 5. Hardening: credential vault separation, approval UI, injection fencing,
    egress allowlist, hostile-page test suite.
@@ -286,8 +371,9 @@ Roadmap, in order:
 Issues and pull requests are welcome. Please keep the zero-runtime-
 dependency rule, run `npm test` before submitting, and include benchmark
 numbers (with caveats) for any performance claim. New planner transports
-(Realtime/Live APIs, other providers) should implement the existing
-`PlannerSession` interface.
+(Realtime/Live APIs, other providers) should implement the
+`PlannerSession` interface, extended as described in ARCHITECTURE.md
+(tool-result reporting back to the model is the missing piece today).
 
 ## License
 

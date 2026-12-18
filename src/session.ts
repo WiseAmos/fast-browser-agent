@@ -1,23 +1,46 @@
-// SessionManager: the duplex glue between broker and planner.
+// SessionManager: glue between broker and planner. Asymmetric
+// streaming, not full-duplex: actions stream out of the planner and
+// execute early; diffs are pushed in locally and, with chat transport,
+// cannot enter a running generation — they drive cancellation and
+// replanning only (see docs/ARCHITECTURE.md, "Streaming and the session").
 //
-// - Diff queue with a coalescing window: bursts of page mutations merge
-//   into one diff before the planner sees them (token/latency saver).
+// - Diff queue with a coalescing window: bursts of page changes merge
+//   into one diff before delivery to the planner session.
 // - Revision numbers: every snapshot/diff carries rev; actions planned
 //   against an old rev whose refs were removed get cancelled, not run blind.
-// - Priority interrupts: dialog appeared / assertion failed / user takeover
-//   preempt normal flow and stop further action emission/execution.
+// - Priority diffs (e.g. dialog appeared) flush immediately but do not
+//   by themselves cancel — the dialog may be what the macro expects
+//   next. Hard cancellation is interrupt() / assertion failure /
+//   repetition guard / invalidated ref.
 // - Early execution: actions run as the planner yields them, while the
 //   planner is still generating the rest.
 import { mergeDiffs } from "./diff.ts";
+import { executeReplay, toReplaySteps, type SiteMemory, type SiteMemoryStats } from "./site-memory.ts";
 import { verifyGoal } from "./verify.ts";
 import type { Planner, PlannerSession } from "./planner.ts";
-import type { Diff, GoalVerification, MacroResult, MacroStep, Snapshot, StepResult, VerificationResult } from "./types.ts";
+import type { AxNode, Diff, GoalVerification, MacroResult, MacroStep, Snapshot, StepResult, VerificationResult } from "./types.ts";
 
 export interface StepExecutor {
   executeStep(step: MacroStep, extracted: Record<string, string>): Promise<StepResult>;
   lastSnapshot: Snapshot | null;
   snapshot?: () => Promise<Snapshot>;
   pageText?: () => Promise<string>; // body text for goal verification
+}
+
+/** Optional runGoal extras. Omitting them keeps the original behaviour. */
+export interface RunGoalOptions {
+  /** Site memory / macro cache: replay a verified macro for this
+   *  origin+path+goal at 0 model calls; record after verification PASS. */
+  siteMemory?: SiteMemory;
+}
+
+/** What the site-memory cache did during a runGoal (when one was passed). */
+export interface MemoryRunInfo {
+  hit: boolean;        // a cached macro was found and replay attempted
+  replayOk?: boolean;  // replay passed verification (planner never ran)
+  recorded?: boolean;  // this run's verified macro was stored for next time
+  key?: string;
+  reason?: string;     // miss / fallback / not-recorded explanation
 }
 
 export class SessionManager {
@@ -75,23 +98,104 @@ export class SessionManager {
    * streaming design for non-full-duplex LLM APIs.
    */
   async runGoal(planner: Planner, goal: string, maxRounds = 6,
-                verify?: GoalVerification): Promise<MacroResult> {
+                verify?: GoalVerification,
+                opts?: RunGoalOptions): Promise<MacroResult & { memory?: MemoryRunInfo }> {
     const t0 = performance.now();
     const allSteps: StepResult[] = [];
     const extracted: Record<string, string> = {};
     let ttfa: number | null = null;
     let history = "";
     let lastVerification: VerificationResult | undefined;
+    // Site memory: replay a previously verified macro for this
+    // origin+path+goal deterministically (0 model calls); on any step
+    // or verification failure invalidate it and fall through to the
+    // planner below, which re-records after its own verification PASS.
+    // Node identity is harvested from snapshots/diffs during the run so
+    // recorded refs can be rebound to role+name queries (site-memory.ts).
+    const memory = opts?.siteMemory;
+    const memoryInfo: MemoryRunInfo | undefined = memory ? { hit: false } : undefined;
+    let startUrl = "";
+    let priorStats: SiteMemoryStats | undefined;
+    const nodeByRef = new Map<string, AxNode>();
+    const duplicateRefs = new Set<string>();
+    let harvestedDiffs = this.deliveredDiffs.length;
+    const harvest = (snap: Snapshot | null) => {
+      if (!memory || !snap) return;
+      const counts = new Map<string, number>();
+      for (const n of snap.nodes) {
+        const k = `${n.role.toLowerCase()}\n${n.name.toLowerCase()}`;
+        counts.set(k, (counts.get(k) ?? 0) + 1);
+      }
+      for (const n of snap.nodes) {
+        // First sighting wins: replay starts from the start page, so the
+        // earliest name a ref had is the one its query must match there.
+        if (!nodeByRef.has(n.ref)) nodeByRef.set(n.ref, n);
+        if ((counts.get(`${n.role.toLowerCase()}\n${n.name.toLowerCase()}`) ?? 0) > 1) {
+          duplicateRefs.add(n.ref);
+        }
+      }
+      for (; harvestedDiffs < this.deliveredDiffs.length; harvestedDiffs++) {
+        const d = this.deliveredDiffs[harvestedDiffs];
+        for (const n of [...d.added, ...d.changed]) {
+          if (!nodeByRef.has(n.ref)) nodeByRef.set(n.ref, n);
+        }
+      }
+    };
+    if (memory) {
+      if (this.executor.snapshot) await this.executor.snapshot().catch(() => null);
+      harvest(this.executor.lastSnapshot);
+      startUrl = this.executor.lastSnapshot?.url ?? "";
+      const entry = startUrl ? memory.lookup(startUrl, goal) : undefined;
+      if (entry) {
+        memoryInfo!.hit = true;
+        memoryInfo!.key = entry.key;
+        const replay = await executeReplay(entry, this.executor, verify);
+        for (const [ref, node] of replay.nodeByRef) {
+          if (!nodeByRef.has(ref)) nodeByRef.set(ref, node);
+        }
+        for (const ref of replay.duplicateRefs) duplicateRefs.add(ref);
+        allSteps.push(...replay.steps);
+        Object.assign(extracted, replay.extracted);
+        ttfa = replay.timeToFirstActionMs;
+        priorStats = memory.markReplay(startUrl, goal, replay.ok);
+        if (replay.ok) {
+          memoryInfo!.replayOk = true;
+          return {
+            status: "done", steps: allSteps, extracted,
+            verification: replay.verification,
+            diff: this.deliveredDiffs[this.deliveredDiffs.length - 1] ?? null,
+            snapshot: this.executor.lastSnapshot,
+            totalMs: performance.now() - t0, timeToFirstActionMs: ttfa,
+            rounds: 0, memory: memoryInfo, // 0 planner generations
+          };
+        }
+        memory.invalidate(startUrl, goal);
+        memoryInfo!.replayOk = false;
+        memoryInfo!.reason = `cached replay failed (${replay.reason}); invalidated, falling back to planner`;
+        history += `- CACHED REPLAY FAILED: ${replay.reason}. The page may be ` +
+          `partially progressed by the replay steps above; continue from the ` +
+          `current page state, do not assume a fresh start.\n` +
+          replay.steps.map((s) =>
+            `- ${s.ok ? "ok" : "FAIL"} ${JSON.stringify(s.step)} ${s.detail ?? ""}`).join("\n") + "\n";
+        harvest(this.executor.lastSnapshot);
+      } else {
+        memoryInfo!.reason = startUrl
+          ? "no cached macro for this origin+path+goal"
+          : "no start page snapshot; site memory needs the executor on the start page";
+      }
+    }
     for (let round = 1; round <= maxRounds; round++) {
       this.invalidatedRefs.clear();
       this.interruptReason = null;
       if (this.executor.snapshot) await this.executor.snapshot();
+      harvest(this.executor.lastSnapshot);
       const context = history
         ? `${goal}\n\nProgress so far (round ${round}):\n${history}\nContinue from the current page. Emit {"do":"done"} only if the goal is fully achieved.`
         : goal;
       const result = await this.run(planner.start(context, this.executor.lastSnapshot));
       allSteps.push(...result.steps);
       Object.assign(extracted, result.extracted);
+      harvest(this.executor.lastSnapshot);
       if (ttfa === null && result.timeToFirstActionMs !== null) {
         ttfa = result.timeToFirstActionMs;
       }
@@ -111,10 +215,25 @@ export class SessionManager {
         verification = verifyGoal(verify, this.executor.lastSnapshot, extracted, text);
         lastVerification = verification;
         if (verification.ok) {
+          // Record ONLY here: independent verification passed. A planner
+          // "done" claim, a blocked/cancelled run, or a run with no
+          // verification spec never enters the cache.
+          if (memory && startUrl) {
+            harvest(this.executor.lastSnapshot);
+            const conv = toReplaySteps(allSteps, nodeByRef, duplicateRefs);
+            if (conv.steps) {
+              const entry = memory.record(startUrl, goal, conv.steps, verify, priorStats);
+              memoryInfo!.recorded = true;
+              memoryInfo!.key = entry.key;
+            } else {
+              memoryInfo!.recorded = false;
+              memoryInfo!.reason = `verified but not recorded: ${conv.reason}`;
+            }
+          }
           return { ...result, status: "done", steps: allSteps, extracted, verification,
                    snapshot: this.executor.lastSnapshot,
                    totalMs: performance.now() - t0, timeToFirstActionMs: ttfa,
-                   rounds: round } as MacroResult;
+                   rounds: round, memory: memoryInfo } as MacroResult & { memory?: MemoryRunInfo };
         }
         if (sawDone) {
           history += `- VERIFICATION FAILED: planner claimed done but ` +
@@ -127,19 +246,30 @@ export class SessionManager {
                    reason: `goal verification failed after ${maxRounds} rounds: ` +
                      verification.failures.join("; "),
                    totalMs: performance.now() - t0, timeToFirstActionMs: ttfa,
-                   rounds: round } as MacroResult;
+                   rounds: round, memory: memoryInfo } as MacroResult & { memory?: MemoryRunInfo };
         }
       } else if (sawDone && result.status === "done") {
         return { ...result, steps: allSteps, extracted,
                  totalMs: performance.now() - t0, timeToFirstActionMs: ttfa,
-                 rounds: round } as MacroResult;
+                 rounds: round, memory: memoryInfo } as MacroResult & { memory?: MemoryRunInfo };
       }
-      if (result.status === "blocked" || result.status === "cancelled") {
+      // Ref-invalidation cancellation is a replan signal, not a user
+      // interrupt: the page changed under the macro, so loop with a
+      // fresh snapshot instead of giving up (live task 2, 18 Dec v2).
+      const replanCancel = result.status === "cancelled" &&
+        /invalidated by a newer diff/.test(result.reason ?? "");
+      if (result.status === "blocked" ||
+          (result.status === "cancelled" && !replanCancel)) {
         return { ...result, steps: allSteps, extracted,
                  totalMs: performance.now() - t0, timeToFirstActionMs: ttfa,
-                 rounds: round } as MacroResult;
+                 rounds: round, memory: memoryInfo } as MacroResult & { memory?: MemoryRunInfo };
       }
-      if (!result.steps.length) break; // planner emitted nothing: no progress
+      // Empty generation = no progress, unless it failed (timeout/stall):
+      // then retrying a fresh generation is exactly the recovery.
+      if (!result.steps.length && result.status === "done") break;
+      if (!result.steps.length) {
+        history += `- planner round failed with no actions: ${result.reason ?? result.status}; retry\n`;
+      }
     }
     return {
       status: "assertion_failed", steps: allSteps, extracted,
@@ -150,6 +280,7 @@ export class SessionManager {
       diff: this.deliveredDiffs[this.deliveredDiffs.length - 1] ?? null,
       snapshot: this.executor.lastSnapshot,
       totalMs: performance.now() - t0, timeToFirstActionMs: ttfa,
+      memory: memoryInfo,
     };
   }
 
@@ -162,6 +293,7 @@ export class SessionManager {
     let timeToFirstActionMs: number | null = null;
     let index = 0;
     let lastStepJson = "", repeatCount = 0;
+    try {
     for await (const step of session.actions()) {
       // Repetition guard: small models loop the last action instead of
       // emitting done. Cancel the generation and let runGoal replan.
@@ -206,6 +338,14 @@ export class SessionManager {
           steps, extracted, t0, timeToFirstActionMs, index, e.message);
       }
       index++;
+    }
+    } catch (e: any) {
+      // Planner stream failure (timeout, provider stall, HTTP error):
+      // surface as a failed round so runGoal replans instead of hanging
+      // or crashing the whole goal (live NIM stall, 18 Dec v2).
+      return this.finish("assertion_failed", steps, extracted, t0,
+        timeToFirstActionMs, index,
+        `planner stream failed: ${e?.message ?? e}`);
     }
     this.flush();
     return this.finish(

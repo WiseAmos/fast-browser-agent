@@ -1,18 +1,23 @@
-// Streaming planner interface.
+// Planner interface — asymmetric streaming, NOT full-duplex.
 //
-// "How do we stream to the LLM?" — the session is a persistent duplex
-// channel, not request/response:
-//   broker  --(state diffs, pushed as they happen)-->  planner
+// "How do we stream to the LLM?" Two directions, only one model-facing:
 //   planner --(macro actions, emitted incrementally)--> broker
-// The broker starts executing action #1 while the planner is still
-// generating action #5 (early execution). A real LLM plugs in by
-// implementing PlannerSession over a streaming API (see llm-planner.ts:
-// OpenAI-compatible SSE chat completions, e.g. NVIDIA NIM / OpenAI;
-// a Realtime/Live API would map diffs->input events, tool calls->actions).
+//   broker  --(state diffs, pushed locally)-->  planner session
+// Actions stream OUT: the broker starts executing action #1 while the
+// planner is still generating action #5 (early execution). Diffs are
+// pushed IN to the local session only: with chat-completions transport
+// (llm-planner.ts: OpenAI-compatible SSE, e.g. NVIDIA NIM / OpenAI) a
+// diff cannot enter a generation already running — it drives local
+// cancellation and the next replan round, whose prompt carries a fresh
+// snapshot. A Realtime/Live/steering transport could map diffs->input
+// events and tool calls->actions on one socket, but that is not
+// implemented (design: docs/ARCHITECTURE.md, "Full-duplex transports").
 import type { Diff, MacroStep, Snapshot, TargetQuery } from "./types.ts";
 
 export interface PlannerSession {
-  /** Broker pushes state diffs here as they occur (already coalesced). */
+  /** Session manager pushes coalesced state diffs here. Local signal
+   *  only: with chat transport these never enter a running generation;
+   *  they inform cancellation/replanning (see header). */
   pushDiff(diff: Diff): void;
   /** Actions emitted incrementally; broker executes as each arrives. */
   actions(): AsyncGenerator<MacroStep>;
@@ -39,7 +44,7 @@ export interface SemanticStep {
 
 /**
  * Deterministic rule-based planner (no API key needed). Implements the
- * exact streaming interface an LLM would: binds semantic targets to refs
+ * same PlannerSession interface as the LLM adapter: binds semantic targets to refs
  * from the snapshot where possible, leaves a query for late binding where
  * the element does not exist yet, and yields actions one at a time.
  */

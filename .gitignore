@@ -7,3 +7,7 @@ node_modules/
 dist/
 coverage/
 .DS_Store
+
+# site-memory macro cache: may contain recorded form-fill text
+.site-memory.json
+.site-memory.json.tmp-*

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { diffSnapshots, mergeDiffs } from "../src/diff.ts";
-import { JsonObjectStream, LlmPlanner } from "../src/llm-planner.ts";
+import { JsonObjectStream, LlmPlanner, formatSnapshotCompact } from "../src/llm-planner.ts";
 import { SessionManager, type StepExecutor } from "../src/session.ts";
 import type { Diff, MacroStep, Snapshot } from "../src/types.ts";
 
@@ -190,4 +190,29 @@ test("runGoal: verified goal accepted even if planner never says done", async ()
     .runGoal(planner as any, "Create account", 6, { text: "Account created for Alex" });
   assert.equal(r.status, "done");
   assert.equal(r.rounds, 1);
+});
+
+test("formatSnapshotCompact: drops StaticText twins, keeps unique text + duplicate interactives", () => {
+  const s = snap(1, [
+    { ref: "e1", role: "heading", name: "Search" },
+    { ref: "e2", role: "StaticText", name: "Search" },        // twin of heading
+    { ref: "e3", role: "button", name: "Go" },
+    { ref: "e4", role: "StaticText", name: "Go" },            // twin of button
+    { ref: "e5", role: "button", name: "Go" },                // duplicate interactive: keep
+    { ref: "e6", role: "StaticText", name: "Unique page text" },
+    { ref: "e7", role: "StaticText", name: "Unique page text" }, // exact repeat: drop
+    { ref: "e8", role: "textbox", name: "Query", value: "shoes", focused: true },
+    { ref: "e9", role: "status", name: "" },
+    { ref: "e10", role: "link", name: "x".repeat(120) },
+  ], "http://x/search");
+  const out = formatSnapshotCompact(s);
+  const lines = out.split("\n");
+  assert.equal(lines[0], "http://x/search | t");
+  assert.deepEqual(lines.slice(1, 7), [
+    'e1 heading "Search"', 'e3 button "Go"', 'e5 button "Go"',
+    'e6 StaticText "Unique page text"',
+    'e8 textbox "Query" value="shoes" focused', "e9 status",
+  ]);
+  assert.match(lines[7], /^e10 link "x{79}…"$/); // long names capped
+  assert.ok(!out.includes("rev"));
 });

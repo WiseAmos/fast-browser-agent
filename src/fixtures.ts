@@ -4,6 +4,9 @@ import { createServer, type Server } from "node:http";
 const page = (title: string, body: string) =>
   `<!doctype html><html><head><title>${title}</title></head><body>${body}</body></html>`;
 
+/** Code the /signup fixture accepts. Test-only; never rendered on-page. */
+export const SIGNUP_TEST_CODE = "424242";
+
 export const FIXTURES: Record<string, string> = {
   "/search": page("Search", `
     <h1>Fixture Search</h1>
@@ -96,7 +99,82 @@ export const FIXTURES: Record<string, string> = {
     </script>`),
 
   "/item": page("Item", `<h1>Result Alpha</h1><p>Price $129</p>`),
+
+  // Account-creation flow for handover tests: form -> (optional human
+  // challenge) -> email verification code -> confirmation. The code is a
+  // fixed test value that is deliberately NOT shown on the page: in real
+  // life it arrives out-of-band (email/SMS) and the user supplies it via
+  // the handover API, so it must never enter a snapshot/diff/model
+  // context. Tests hand SIGNUP_TEST_CODE to the flow the same way.
+  "/signup": signupPage(false),
+  "/signup-captcha": signupPage(true),
 };
+
+function signupPage(withChallenge: boolean): string {
+  return page("Sign up", `
+    <h1>Create your account</h1>
+    <div id="stage">
+      <form id="f">
+        <label>Email <input aria-label="Email" id="email" type="email" autocomplete="email"></label>
+        <label>Full name <input aria-label="Full name" id="fullname" autocomplete="name"></label>
+        <label>Username <input aria-label="Username" id="username" autocomplete="username"></label>
+        <label>Password <input aria-label="Password" id="password" type="password" autocomplete="new-password"></label>
+        <button type="submit">Sign up</button>
+      </form>
+      <div id="err"></div>
+    </div>
+    <script>
+      const stage = document.getElementById('stage');
+      const val = (id) => document.getElementById(id).value.trim();
+      const codeStep = (email, username) => {
+        stage.innerHTML =
+          '<h2>Check your email</h2>' +
+          '<p>We sent a 6-digit verification code to ' + email + '.</p>' +
+          '<label>Verification code <input aria-label="Verification code" id="code" ' +
+          'inputmode="numeric" autocomplete="one-time-code"></label>' +
+          '<button id="verify">Verify</button><div id="err"></div>';
+        document.getElementById('verify').onclick = () => {
+          if (val('code') === '${SIGNUP_TEST_CODE}') {
+            stage.innerHTML = '<p role="status">Account created — welcome, @' +
+              username + '</p><p>Your account is ready.</p>';
+          } else {
+            document.getElementById('err').innerHTML =
+              '<p role="alert">Incorrect code, try again.</p>';
+          }
+        };
+      };
+      const challengeStep = (email, username) => {
+        stage.innerHTML =
+          '<h2>One more step</h2>' +
+          '<p>Please complete the verification challenge.</p>' +
+          '<label><input type="checkbox" aria-label="I\\'m not a robot" id="robot"> ' +
+          'I\\'m not a robot</label>' +
+          '<button id="continue">Continue</button><div id="err"></div>';
+        document.getElementById('continue').onclick = () => {
+          if (!document.getElementById('robot').checked) {
+            document.getElementById('err').innerHTML =
+              '<p role="alert">Please confirm you are not a robot.</p>';
+            return;
+          }
+          codeStep(email, username);
+        };
+      };
+      document.getElementById('f').onsubmit = (e) => {
+        e.preventDefault();
+        const email = val('email'), username = val('username');
+        const err = (m) => {
+          document.getElementById('err').innerHTML = '<p role="alert">' + m + '</p>';
+        };
+        if (!email.includes('@')) return err('Enter a valid email address.');
+        if (!val('fullname')) return err('Enter your full name.');
+        if (!username) return err('Choose a username.');
+        if (document.getElementById('password').value.length < 8) {
+          return err('Password must be at least 8 characters.');
+        }
+        ${withChallenge ? "challengeStep(email, username);" : "codeStep(email, username);"}
+      };
+    </script>`);
+}
 
 export function startFixtureServer(): Promise<{ server: Server; base: string }> {
   const server = createServer((req, res) => {

@@ -1,21 +1,25 @@
 import type { AxNode, Diff, Snapshot } from "./types.ts";
 
-function signature(n: AxNode): string {
-  return [n.role, n.name, n.value ?? "", n.disabled ? "d" : "", n.checked ? "c" : "",
-    n.expanded ? "x" : "", n.focused ? "f" : ""].join("|");
+function sameNode(a: AxNode, b: AxNode): boolean {
+  return a.role === b.role && a.name === b.name &&
+    (a.value ?? "") === (b.value ?? "") &&
+    !!a.disabled === !!b.disabled && !!a.checked === !!b.checked &&
+    !!a.expanded === !!b.expanded && !!a.focused === !!b.focused;
 }
 
 /** Compact diff between two snapshots. Pure function — unit tested. */
 export function diffSnapshots(prev: Snapshot | null, next: Snapshot): Diff {
   const prevMap = new Map((prev?.nodes ?? []).map((n) => [n.ref, n]));
-  const nextMap = new Map(next.nodes.map((n) => [n.ref, n]));
   const added: AxNode[] = [], changed: AxNode[] = [], removed: string[] = [];
-  for (const [ref, node] of nextMap) {
-    const before = prevMap.get(ref);
+  for (const node of next.nodes) {
+    const before = prevMap.get(node.ref);
     if (!before) added.push(node);
-    else if (signature(before) !== signature(node)) changed.push(node);
+    else {
+      prevMap.delete(node.ref); // leftovers in prevMap are the removed refs
+      if (!sameNode(before, node)) changed.push(node);
+    }
   }
-  for (const ref of prevMap.keys()) if (!nextMap.has(ref)) removed.push(ref);
+  for (const ref of prevMap.keys()) removed.push(ref);
   const dialogAdded = added.some((n) => n.role === "dialog" || n.role === "alertdialog");
   return {
     rev: next.rev,

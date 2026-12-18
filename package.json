@@ -31,7 +31,8 @@
     "demo": "node src/demo.ts",
     "bench": "node src/bench.ts",
     "test": "node --test \"test/*.test.ts\"",
-    "probe": "node src/probe.ts"
+    "probe": "node src/probe.ts",
+    "profile": "node src/profile.ts"
   },
   "devDependencies": {
     "@puppeteer/browsers": "^2.0.0"
