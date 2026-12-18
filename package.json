@@ -1,0 +1,39 @@
+{
+  "name": "fast-browser-agent",
+  "version": "0.1.0",
+  "description": "Human-speed browser navigation for agents: streaming state diffs + macro execution over raw CDP, no screenshot loop",
+  "type": "module",
+  "license": "MIT",
+  "author": "Amos Lim",
+  "homepage": "https://github.com/WiseAmos/fast-browser-agent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WiseAmos/fast-browser-agent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/WiseAmos/fast-browser-agent/issues"
+  },
+  "keywords": [
+    "browser-agent",
+    "cdp",
+    "accessibility-tree",
+    "llm",
+    "streaming",
+    "automation",
+    "chromium",
+    "nvidia-nim"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "setup:browser": "npx -y @puppeteer/browsers install chrome-headless-shell@stable --path ./.browsers",
+    "demo": "node src/demo.ts",
+    "bench": "node src/bench.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "probe": "node src/probe.ts"
+  },
+  "devDependencies": {
+    "@puppeteer/browsers": "^2.0.0"
+  }
+}

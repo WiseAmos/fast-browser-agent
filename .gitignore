@@ -1,0 +1,9 @@
+node_modules/
+.browsers/
+.env
+.env.*
+!.env.example
+*.log
+dist/
+coverage/
+.DS_Store
